@@ -1,10 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_JINA_TIMEOUT_MS,
+  DEFAULT_TIMEOUT_MS,
   extractTrailMetadataFromHtml,
+  extractTrailMetadataFromJinaResponse,
   importTrailFromUrl,
+  isThinTrailMetadata,
+  mergeTrailMetadata,
   SsrfBlockedError,
   UrlImportError,
   validateSafeExternalUrl,
+  type ImportedTrailMetadata,
 } from "@/lib/importer/scraper";
 
 describe("IMP-01 & IMP-02: URL Importer & SSRF protection", () => {
@@ -361,5 +367,755 @@ describe("IMP-01 & IMP-02: URL Importer & SSRF protection", () => {
     );
     expect(oversizeResult.title).toBe("Szlak Huge");
     expect(oversizeResult.parsedGpx).toBeNull();
+  });
+});
+
+describe("Hybrid Jina AI Reader fallback & enrichment (AC-1..AC-8)", () => {
+  const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+  const originalJinaKey = process.env.JINA_API_KEY;
+
+  const sampleGpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>SPA Trail</name>
+    <trkseg>
+      <trkpt lat="50.1000" lon="19.1000"><ele>300</ele></trkpt>
+      <trkpt lat="50.1100" lon="19.1200"><ele>320</ele></trkpt>
+      <trkpt lat="50.1200" lon="19.1300"><ele>310</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`;
+
+  const sampleJinaJson = (overrides?: Record<string, unknown>) =>
+    JSON.stringify({
+      code: 200,
+      status: 20000,
+      data: {
+        title: "Szlak Orlich Gniazd | SLASKIE.travel",
+        description:
+          "Malowniczy szlak rowerowy przez Jurę Krakowsko-Częstochowską z licznymi zamkami i punktami widokowymi.",
+        url: "https://slaskie.travel/route/987654",
+        content: [
+          "# Szlak Orlich Gniazd",
+          "",
+          "Długość: 185,5 km. Przewyższenie: 1420 m. Poziom trudności: średni. Nawierzchnia: mieszana.",
+          "",
+          "Trasa prowadzi przez najciekawsze wapienne ostańce, rezerwaty przyrody oraz historyczne ruiny średniowiecznych warowni.",
+          "",
+          "![Widok na zamek](https://cdn.slaskie.travel/images/zamek.jpg)",
+          "[Pobierz GPX](https://cdn.slaskie.travel/tracks/orle-gniazda.gpx)",
+        ].join("\n"),
+        metadata: {
+          "og:image": "https://cdn.slaskie.travel/images/og-orle.jpg",
+          "og:site_name": "SLASKIE.travel",
+        },
+        links: {
+          "Ślad GPX": "https://cdn.slaskie.travel/tracks/orle-gniazda.gpx",
+          "Niebezpieczny": "javascript:alert(1)",
+          "Strona główna": "https://slaskie.travel/",
+        },
+        images: {
+          "Panorama": "https://cdn.slaskie.travel/images/panorama.jpg",
+          "Logo": "https://cdn.slaskie.travel/assets/site-logo.png",
+          "Inline": "data:image/png;base64,AAAA",
+        },
+        ...overrides,
+      },
+    });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (originalJinaKey === undefined) {
+      delete process.env.JINA_API_KEY;
+    } else {
+      process.env.JINA_API_KEY = originalJinaKey;
+    }
+  });
+
+  function readHeader(
+    init: RequestInit | undefined,
+    name: string,
+  ): string | undefined {
+    if (!init?.headers) return undefined;
+    return new Headers(init.headers).get(name) ?? undefined;
+  }
+
+  function makeTimeoutError(message = "Timed out"): Error {
+    const error = new Error(message);
+    error.name = "TimeoutError";
+    return error;
+  }
+
+  it("exports expected default timeout constants", () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(8_000);
+    expect(DEFAULT_JINA_TIMEOUT_MS).toBe(18_000);
+  });
+
+  it("AC-1: uses direct fast path with zero r.jina.ai calls when SSR HTML is rich", async () => {
+    const richParagraph =
+      "Rozbudowany opis trasy rowerowej prowadzącej przez malownicze tereny leśne, doliny rzeczne i spokojne drogi asfaltowe bez ruchu samochodowego.";
+    const requestedUrls: string[] = [];
+
+    const result = await importTrailFromUrl("https://example.org/trasa-rich", {
+      resolveDns: publicDns,
+      fetchFn: async (input) => {
+        requestedUrls.push(String(input));
+        return new Response(
+          `<html><head><title>Leśna Pętla</title></head><body><p>${richParagraph}</p></body></html>`,
+          {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          },
+        );
+      },
+    });
+
+    expect(requestedUrls).toEqual(["https://example.org/trasa-rich"]);
+    expect(result.importMethod).toBe("direct");
+    expect(result.title).toBe("Leśna Pętla");
+    expect(result.content).toContain(richParagraph);
+  });
+
+  it.each([
+    ["HTTP 403", async () => new Response("Forbidden", { status: 403 })],
+    ["HTTP 429", async () => new Response("Rate limit", { status: 429 })],
+    ["HTTP 500", async () => new Response("Server error", { status: 500 })],
+    ["HTTP 503", async () => new Response("Unavailable", { status: 503 })],
+    [
+      "TimeoutError",
+      async () => {
+        throw makeTimeoutError();
+      },
+    ],
+    [
+      "network error",
+      async () => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+  ])(
+    "AC-2 & AC-6: falls back to Jina Reader on direct %s and fetches discovered GPX directly",
+    async (_label, directHandler) => {
+      delete process.env.JINA_API_KEY;
+      const calls: Array<{ url: string; init?: RequestInit }> = [];
+
+      const result = await importTrailFromUrl(
+        "https://slaskie.travel/route/987654?lang=pl",
+        {
+          resolveDns: publicDns,
+          fetchFn: async (input, init) => {
+            const url = String(input);
+            calls.push({ url, init });
+            if (url.startsWith("https://r.jina.ai/")) {
+              return new Response(sampleJinaJson(), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (url.endsWith(".gpx")) {
+              return new Response(sampleGpx, {
+                status: 200,
+                headers: { "content-type": "application/gpx+xml" },
+              });
+            }
+            return directHandler();
+          },
+        },
+      );
+
+      expect(calls.map((c) => c.url)).toEqual([
+        "https://slaskie.travel/route/987654?lang=pl",
+        "https://r.jina.ai/https://slaskie.travel/route/987654?lang=pl",
+        "https://cdn.slaskie.travel/tracks/orle-gniazda.gpx",
+      ]);
+
+      const jinaCall = calls[1];
+      expect(readHeader(jinaCall?.init, "accept")).toBe("application/json");
+      expect(readHeader(jinaCall?.init, "x-with-links-summary")).toBe("true");
+      expect(readHeader(jinaCall?.init, "x-with-images-summary")).toBe("true");
+      expect(readHeader(jinaCall?.init, "authorization")).toBeUndefined();
+
+      expect(result.importMethod).toBe("jina-fallback");
+      expect(result.sourceName).toBe("SLASKIE.travel");
+      expect(result.region).toBe("slaskie");
+      expect(result.title).toBe("Szlak Orlich Gniazd");
+      expect(result.shortDescription).toContain("Jurę");
+      expect(result.coverImageUrl).toBe(
+        "https://cdn.slaskie.travel/images/og-orle.jpg",
+      );
+      expect(result.imageUrls).toEqual([
+        "https://cdn.slaskie.travel/images/og-orle.jpg",
+        "https://cdn.slaskie.travel/images/panorama.jpg",
+        "https://cdn.slaskie.travel/images/zamek.jpg",
+      ]);
+      expect(result.gpxUrl).toBe(
+        "https://cdn.slaskie.travel/tracks/orle-gniazda.gpx",
+      );
+      expect(result.distanceKm).toBe(185.5);
+      expect(result.elevationGainM).toBe(1420);
+      expect(result.difficulty).toBe("moderate");
+      expect(result.surface).toBe("mixed");
+      expect(result.parsedGpx).not.toBeNull();
+      expect(result.parsedGpx?.routePoints).toHaveLength(3);
+    },
+  );
+
+  it("AC-3: enriches thin SPA HTML via Jina Reader without losing direct metadata", async () => {
+    const requestedUrls: string[] = [];
+
+    const result = await importTrailFromUrl("https://spa.example.org/route/1", {
+      resolveDns: publicDns,
+      fetchFn: async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.startsWith("https://r.jina.ai/")) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              status: 20000,
+              data: {
+                title: "Szlak Beskidzki — Pełna nazwa",
+                description:
+                  "Szczegółowy opis trasy rowerowej wyrenderowany w aplikacji SPA z pięknymi panoramami górskimi.",
+                content:
+                  "Długość: 42 km. Przewyższenie: 650 m. Poziom trudności: trudna. Nawierzchnia: szutrowa. Trasa prowadzi grzbietami górskimi przez polany widokowe.",
+                images: { Hero: "https://spa.example.org/hero.jpg" },
+                links: { GPX: "https://spa.example.org/beskid.gpx" },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith(".gpx")) {
+          return new Response(sampleGpx, {
+            status: 200,
+            headers: { "content-type": "application/gpx+xml" },
+          });
+        }
+        return new Response(
+          `<html><head><title>App</title><meta property="og:image" content="https://spa.example.org/direct-cover.jpg" /><meta property="og:site_name" content="SPA Portal" /></head><body><div id="root"></div></body></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      },
+    });
+
+    expect(requestedUrls).toEqual([
+      "https://spa.example.org/route/1",
+      "https://r.jina.ai/https://spa.example.org/route/1",
+      "https://spa.example.org/beskid.gpx",
+    ]);
+    expect(result.importMethod).toBe("jina-enriched");
+    expect(result.sourceName).toBe("SPA Portal");
+    expect(result.title).toBe("Szlak Beskidzki — Pełna nazwa");
+    expect(result.coverImageUrl).toBe(
+      "https://spa.example.org/direct-cover.jpg",
+    );
+    expect(result.imageUrls).toEqual([
+      "https://spa.example.org/direct-cover.jpg",
+      "https://spa.example.org/hero.jpg",
+    ]);
+    expect(result.distanceKm).toBe(42);
+    expect(result.parsedGpx).not.toBeNull();
+  });
+
+  it("AC-3: degrades gracefully to partial direct metadata when Jina fails during enrichment", async () => {
+    const result = await importTrailFromUrl("https://spa.example.org/thin", {
+      resolveDns: publicDns,
+      fetchFn: async (input) => {
+        if (String(input).startsWith("https://r.jina.ai/")) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        return new Response(
+          `<html><head><title>SPA Shell</title></head><body><div id="root"></div></body></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      },
+    });
+
+    expect(result.importMethod).toBe("direct");
+    expect(result.title).toBe("SPA Shell");
+    expect(result.parsedGpx).toBeNull();
+  });
+
+  it("AC-3 & AC-5: does not swallow SsrfBlockedError if Jina redirects to a private IP during enrichment", async () => {
+    await expect(
+      importTrailFromUrl("https://spa.example.org/thin-ssrf", {
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          if (String(input).startsWith("https://r.jina.ai/")) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: "http://169.254.169.254/latest/meta-data/" },
+            });
+          }
+          return new Response(
+            `<html><head><title>SPA Shell</title></head><body><div id="root"></div></body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } },
+          );
+        },
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+  });
+
+  it("AC-4: supports explicit mode 'jina' (skips direct fetch) and explicit mode 'direct' (never calls Jina)", async () => {
+    const jinaModeCalls: string[] = [];
+    const jinaResult = await importTrailFromUrl(
+      "https://example.org/dynamic-trail",
+      {
+        mode: "jina",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          const url = String(input);
+          jinaModeCalls.push(url);
+          if (url.startsWith("https://r.jina.ai/")) {
+            return new Response(sampleJinaJson({ links: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(sampleGpx, {
+            status: 200,
+            headers: { "content-type": "application/gpx+xml" },
+          });
+        },
+      },
+    );
+
+    expect(jinaModeCalls[0]).toBe(
+      "https://r.jina.ai/https://example.org/dynamic-trail",
+    );
+    expect(jinaModeCalls).not.toContain("https://example.org/dynamic-trail");
+    expect(jinaResult.importMethod).toBe("jina-direct");
+
+    const directErrorCalls: string[] = [];
+    await expect(
+      importTrailFromUrl("https://waf.example.org/blocked", {
+        mode: "direct",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          directErrorCalls.push(String(input));
+          return new Response("Forbidden", { status: 403 });
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 502 });
+    expect(directErrorCalls).toEqual(["https://waf.example.org/blocked"]);
+
+    const directThinCalls: string[] = [];
+    const directThin = await importTrailFromUrl(
+      "https://spa.example.org/shell",
+      {
+        mode: "direct",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          directThinCalls.push(String(input));
+          return new Response(
+            `<html><head><title>Thin</title></head><body></body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } },
+          );
+        },
+      },
+    );
+    expect(directThinCalls).toEqual(["https://spa.example.org/shell"]);
+    expect(directThin.importMethod).toBe("direct");
+  });
+
+  it("AC-5: never calls Jina Reader on SSRF, DNS failure, redirect to private IP, 404, non-HTML 422, or oversize 422", async () => {
+    const fetchSpy = vi.fn<typeof fetch>(async () => {
+      throw new Error("Should not call fetch");
+    });
+
+    for (const mode of ["auto", "direct", "jina"] as const) {
+      await expect(
+        importTrailFromUrl("http://127.0.0.1/admin", {
+          mode,
+          resolveDns: publicDns,
+          fetchFn: fetchSpy,
+        }),
+      ).rejects.toThrow(SsrfBlockedError);
+
+      await expect(
+        importTrailFromUrl("https://rebind.example.org/route", {
+          mode,
+          resolveDns: async () => [{ address: "10.0.0.5", family: 4 }],
+          fetchFn: fetchSpy,
+        }),
+      ).rejects.toThrow(SsrfBlockedError);
+
+      await expect(
+        importTrailFromUrl("https://dnsfail.example.org/route", {
+          mode,
+          resolveDns: async () => {
+            throw new Error("ENOTFOUND");
+          },
+          fetchFn: fetchSpy,
+        }),
+      ).rejects.toMatchObject({ statusCode: 502 });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Direct 302 redirect to private IP
+    const redirectCalls: string[] = [];
+    await expect(
+      importTrailFromUrl("https://public.example.org/redirect", {
+        mode: "auto",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          redirectCalls.push(String(input));
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://169.254.169.254/latest/meta-data/" },
+          });
+        },
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+    expect(redirectCalls).toEqual(["https://public.example.org/redirect"]);
+
+    // Direct 404
+    const notFoundCalls: string[] = [];
+    await expect(
+      importTrailFromUrl("https://public.example.org/missing", {
+        mode: "auto",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          notFoundCalls.push(String(input));
+          return new Response("Not Found", { status: 404 });
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 502 });
+    expect(notFoundCalls).toEqual(["https://public.example.org/missing"]);
+
+    // Direct 200 non-HTML (PDF) -> 422
+    const pdfCalls: string[] = [];
+    await expect(
+      importTrailFromUrl("https://public.example.org/map.pdf", {
+        mode: "auto",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          pdfCalls.push(String(input));
+          return new Response("%PDF", {
+            status: 200,
+            headers: { "content-type": "application/pdf" },
+          });
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 422 });
+    expect(pdfCalls).toEqual(["https://public.example.org/map.pdf"]);
+
+    // Direct 200 oversize HTML (> 2 MB) -> 422
+    const oversizeCalls: string[] = [];
+    await expect(
+      importTrailFromUrl("https://public.example.org/huge.html", {
+        mode: "auto",
+        resolveDns: publicDns,
+        fetchFn: async (input) => {
+          oversizeCalls.push(String(input));
+          return new Response("<html></html>", {
+            status: 200,
+            headers: {
+              "content-type": "text/html",
+              "content-length": String(3 * 1024 * 1024),
+            },
+          });
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 422 });
+    expect(oversizeCalls).toEqual(["https://public.example.org/huge.html"]);
+
+    // Private jinaBaseUrl rejected via SSRF check
+    await expect(
+      importTrailFromUrl("https://public.example.org/trail", {
+        mode: "jina",
+        jinaBaseUrl: "http://127.0.0.1:9999/",
+        resolveDns: publicDns,
+        fetchFn: fetchSpy,
+      }),
+    ).rejects.toThrow(SsrfBlockedError);
+  });
+
+  it("AC-7: attaches optional Authorization header from env/option, strips it on cross-origin redirects, and never leaks key in errors", async () => {
+    const secretKey = "jina_super_secret_test_key_12345";
+    process.env.JINA_API_KEY = secretKey;
+
+    const seenAuthHeaders: Array<{ url: string; auth: string | undefined }> = [];
+    await importTrailFromUrl("https://example.org/redirected-jina", {
+      mode: "jina",
+      resolveDns: publicDns,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        seenAuthHeaders.push({
+          url,
+          auth: readHeader(init, "authorization"),
+        });
+        if (url.startsWith("https://r.jina.ai/https://")) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://r.jina.ai/cached/abc" },
+          });
+        }
+        if (url === "https://r.jina.ai/cached/abc") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://cdn-other.example.net/payload.json" },
+          });
+        }
+        return new Response(sampleJinaJson({ links: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    expect(seenAuthHeaders).toEqual([
+      {
+        url: "https://r.jina.ai/https://example.org/redirected-jina",
+        auth: `Bearer ${secretKey}`,
+      },
+      {
+        url: "https://r.jina.ai/cached/abc",
+        auth: `Bearer ${secretKey}`,
+      },
+      {
+        url: "https://cdn-other.example.net/payload.json",
+        auth: undefined,
+      },
+      {
+        url: "https://cdn.slaskie.travel/tracks/orle-gniazda.gpx",
+        auth: undefined,
+      },
+    ]);
+
+    // Option empty string suppresses env var
+    let suppressedAuth: string | undefined = "sentinel";
+    await importTrailFromUrl("https://example.org/no-auth", {
+      mode: "jina",
+      jinaApiKey: "",
+      resolveDns: publicDns,
+      fetchFn: async (_input, init) => {
+        suppressedAuth = readHeader(init, "authorization");
+        return new Response(sampleJinaJson({ links: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    expect(suppressedAuth).toBeUndefined();
+
+    // Error messages never contain JINA_API_KEY
+    const httpError = await importTrailFromUrl(
+      "https://example.org/leak-check",
+      {
+        mode: "jina",
+        jinaApiKey: secretKey,
+        resolveDns: publicDns,
+        fetchFn: async () =>
+          new Response(`Upstream error mentioning ${secretKey}`, {
+            status: 502,
+          }),
+      },
+    ).catch((err: unknown) => err);
+    expect(httpError).toBeInstanceOf(UrlImportError);
+    expect((httpError as Error).message).not.toContain(secretKey);
+
+    const networkError = await importTrailFromUrl(
+      "https://example.org/leak-check-2",
+      {
+        mode: "jina",
+        jinaApiKey: secretKey,
+        resolveDns: publicDns,
+        fetchFn: async () => {
+          throw new Error(`Socket failed with ${secretKey}`);
+        },
+      },
+    ).catch((err: unknown) => err);
+    expect(networkError).toBeInstanceOf(UrlImportError);
+    expect((networkError as Error).message).not.toContain(secretKey);
+  });
+
+  it("AC-8: enforces direct 8s and Jina 18s timeouts and rejects Jina responses > 2 MB with status 502", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+
+    await importTrailFromUrl("https://example.org/timeout-check", {
+      mode: "auto",
+      resolveDns: publicDns,
+      fetchFn: async (input) => {
+        if (String(input).startsWith("https://r.jina.ai/")) {
+          return new Response(sampleJinaJson({ links: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("Forbidden", { status: 403 });
+      },
+    });
+
+    expect(timeoutSpy).toHaveBeenNthCalledWith(1, 8_000);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(2, 18_000);
+
+    // Oversize Jina response (declared content-length > 2 MB) -> 502
+    await expect(
+      importTrailFromUrl("https://example.org/huge-jina", {
+        mode: "jina",
+        resolveDns: publicDns,
+        fetchFn: async () =>
+          new Response("{}", {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "content-length": String(3 * 1024 * 1024),
+            },
+          }),
+      }),
+    ).rejects.toMatchObject({ statusCode: 502 });
+
+    // Oversize Jina response (streamed body > 2 MB without content-length) -> 502
+    const chunk = new Uint8Array(1024 * 1024); // 1 MB
+    await expect(
+      importTrailFromUrl("https://example.org/huge-jina-stream", {
+        mode: "jina",
+        resolveDns: publicDns,
+        fetchFn: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(chunk);
+                controller.enqueue(chunk);
+                controller.enqueue(new Uint8Array(1));
+                controller.close();
+              },
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+      }),
+    ).rejects.toMatchObject({ statusCode: 502 });
+
+    // Timeout on Jina -> 502 with 18s message
+    await expect(
+      importTrailFromUrl("https://example.org/slow-jina", {
+        mode: "jina",
+        resolveDns: publicDns,
+        fetchFn: async () => {
+          throw makeTimeoutError();
+        },
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 502,
+      message: expect.stringContaining("18s"),
+    });
+  });
+
+  it("parses Jina JSON edge cases (array links/images, metadata OG fallback, invalid JSON, code >= 400)", () => {
+    const arrayParsed = extractTrailMetadataFromJinaResponse(
+      JSON.stringify({
+        code: 200,
+        data: {
+          metadata: {
+            "OG:Title": "Jura Północna",
+            "og:description":
+              "Szlak rowerowy biegnący przez malownicze wzgórza wapienne i lasy bukowe północnej Jury.",
+            "twitter:image": "/img/jura-cover.webp",
+          },
+          content: "Krótki wstęp.\n\n![Widok](https://cdn.example.org/a.jpg \"A\")\n[Ślad](tracks/jura.gpx?v=1)",
+          links: [
+            "https://cdn.example.org/extra.gpx",
+            { text: "Bad", href: "javascript:void(0)" },
+            { text: "Not GPX", url: "https://cdn.example.org/about.html" },
+          ],
+          images: [
+            "https://cdn.example.org/b.jpg",
+            { alt: "Logo", src: "https://cdn.example.org/logo.svg" },
+            { alt: "View", url: "https://cdn.example.org/view.jpg" },
+          ],
+        },
+      }),
+      "https://example.org/trasy/jura",
+    );
+
+    expect(arrayParsed.title).toBe("Jura Północna");
+    expect(arrayParsed.coverImageUrl).toBe(
+      "https://example.org/img/jura-cover.webp",
+    );
+    expect(arrayParsed.imageUrls).toEqual([
+      "https://example.org/img/jura-cover.webp",
+      "https://cdn.example.org/b.jpg",
+      "https://cdn.example.org/view.jpg",
+      "https://cdn.example.org/a.jpg",
+    ]);
+    expect(arrayParsed.gpxUrls).toEqual([
+      "https://cdn.example.org/extra.gpx",
+      "https://example.org/trasy/tracks/jura.gpx?v=1",
+    ]);
+
+    expect(() =>
+      extractTrailMetadataFromJinaResponse("{not-json", "https://example.org"),
+    ).toThrow(UrlImportError);
+    expect(() =>
+      extractTrailMetadataFromJinaResponse(
+        JSON.stringify({ code: 429, data: {} }),
+        "https://example.org",
+      ),
+    ).toThrow(UrlImportError);
+    expect(() =>
+      extractTrailMetadataFromJinaResponse(
+        JSON.stringify({ ok: true }),
+        "https://example.org",
+      ),
+    ).toThrow(UrlImportError);
+  });
+
+  it("evaluates isThinTrailMetadata and mergeTrailMetadata deterministically", () => {
+    const base: ImportedTrailMetadata = {
+      sourceUrl: "https://example.org/trail",
+      sourceName: "Portal",
+      title: "App",
+      shortDescription: null,
+      content: "Krótko",
+      coverImageUrl: "https://example.org/a.jpg",
+      imageUrls: ["https://example.org/a.jpg"],
+      gpxUrl: null,
+      gpxUrls: [],
+      region: null,
+      distanceKm: null,
+      elevationGainM: null,
+      difficulty: null,
+      surface: null,
+      parsedGpx: null,
+    };
+
+    expect(isThinTrailMetadata(base)).toBe(true);
+    expect(isThinTrailMetadata({ ...base, title: null, content: "x".repeat(200) })).toBe(true);
+    expect(isThinTrailMetadata({ ...base, gpxUrls: ["https://example.org/t.gpx"] })).toBe(false);
+    expect(isThinTrailMetadata({ ...base, content: "x".repeat(120) })).toBe(false);
+
+    const enriched = mergeTrailMetadata(base, {
+      ...base,
+      sourceName: "Other",
+      title: "Szlak Nadwiślański",
+      shortDescription: "Opis z Jina",
+      content: "Pełny opis trasy rowerowej nad Wisłą.",
+      coverImageUrl: "https://example.org/b.jpg",
+      imageUrls: ["https://example.org/a.jpg", "https://example.org/b.jpg"],
+      gpxUrl: "https://example.org/w.gpx",
+      gpxUrls: ["https://example.org/w.gpx"],
+      region: "slaskie",
+      distanceKm: 55,
+      elevationGainM: 300,
+      difficulty: "easy",
+      surface: "asphalt",
+    });
+
+    expect(enriched.sourceName).toBe("Portal");
+    expect(enriched.title).toBe("Szlak Nadwiślański");
+    expect(enriched.coverImageUrl).toBe("https://example.org/a.jpg");
+    expect(enriched.imageUrls).toEqual([
+      "https://example.org/a.jpg",
+      "https://example.org/b.jpg",
+    ]);
+    expect(enriched.gpxUrl).toBe("https://example.org/w.gpx");
+    expect(enriched.region).toBe("slaskie");
+    expect(enriched.distanceKm).toBe(55);
+    expect(enriched.importMethod).toBe("jina-enriched");
   });
 });

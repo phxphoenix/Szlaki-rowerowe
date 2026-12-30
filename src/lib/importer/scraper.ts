@@ -3,11 +3,23 @@ import net from "node:net";
 import type { Difficulty, RegionSlug, Surface } from "@/lib/constants/regions";
 import { parseGpx, type ParsedGpxResult } from "@/lib/gpx/parser";
 
-const DEFAULT_TIMEOUT_MS = 8_000;
+export const DEFAULT_TIMEOUT_MS = 8_000;
+export const DEFAULT_JINA_TIMEOUT_MS = 18_000;
+const DEFAULT_JINA_BASE_URL = "https://r.jina.ai/";
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_GPX_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
 const MAX_REDIRECTS = 3;
 const MAX_SHORT_DESCRIPTION_LENGTH = 360;
+const MAX_CONTENT_LENGTH = 4_000;
+const THIN_CONTENT_THRESHOLD = 120;
+
+export type ImportMode = "auto" | "direct" | "jina";
+
+export type ImportMethod =
+  | "direct"
+  | "jina-fallback"
+  | "jina-enriched"
+  | "jina-direct";
 
 export class SsrfBlockedError extends Error {
   constructor(message: string) {
@@ -26,6 +38,22 @@ export class UrlImportError extends Error {
   }
 }
 
+class InternalUpstreamImportError extends UrlImportError {
+  readonly upstreamStatus?: number;
+  readonly fallbackEligible: boolean;
+
+  constructor(
+    message: string,
+    statusCode: 400 | 422 | 502,
+    options: { upstreamStatus?: number; fallbackEligible: boolean },
+  ) {
+    super(message, statusCode);
+    this.name = "UrlImportError";
+    this.upstreamStatus = options.upstreamStatus;
+    this.fallbackEligible = options.fallbackEligible;
+  }
+}
+
 export interface DnsAddressRecord {
   address: string;
   family?: number;
@@ -37,6 +65,11 @@ export interface ImportUrlOptions {
   resolveDns?: DnsResolver;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  mode?: ImportMode;
+  jinaTimeoutMs?: number;
+  jinaApiKey?: string;
+  /** Internal/test seam only — NEVER derived from user input. */
+  jinaBaseUrl?: string;
 }
 
 export interface ImportedTrailMetadata {
@@ -55,6 +88,7 @@ export interface ImportedTrailMetadata {
   difficulty: Difficulty | null;
   surface: Surface | null;
   parsedGpx?: ParsedGpxResult | null;
+  importMethod?: ImportMethod;
 }
 
 function stripIpv6BracketsAndZone(ip: string): string {
@@ -724,11 +758,385 @@ export function extractTrailMetadataFromHtml(
   };
 }
 
+function isSlaskieTravelHostname(hostname: string): boolean {
+  return hostname === "slaskie.travel" || hostname.endsWith(".slaskie.travel");
+}
+
+function getHostname(sourceUrl: string): string {
+  try {
+    return new URL(sourceUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function stripMarkdownInlineSyntax(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripMarkdownUrlToken(rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (trimmed.startsWith("<")) {
+    const closing = trimmed.indexOf(">");
+    if (closing > 1) {
+      return trimmed.slice(1, closing).trim();
+    }
+  }
+  return trimmed.split(/\s+/)[0] ?? "";
+}
+
+function isGpxCandidateUrl(url: string, isSlaskieTravel: boolean): boolean {
+  if (/\.gpx(?:[?&#]|$)/i.test(url)) return true;
+  if (isSlaskieTravel && /\/download\/route\/gpx\/\d+(?:[?&#]|$)/i.test(url)) {
+    return true;
+  }
+  return false;
+}
+
+function extractStringUrlsFromSummary(
+  summary: unknown,
+  preferredObjectKeys: readonly string[],
+): string[] {
+  if (!summary || typeof summary !== "object") return [];
+  const results: string[] = [];
+
+  if (Array.isArray(summary)) {
+    for (const entry of summary) {
+      if (typeof entry === "string") {
+        results.push(entry);
+      } else if (Array.isArray(entry)) {
+        const tupleUrl = entry[1] ?? entry[0];
+        if (typeof tupleUrl === "string") {
+          results.push(tupleUrl);
+        }
+      } else if (entry && typeof entry === "object") {
+        const record = entry as Record<string, unknown>;
+        for (const key of preferredObjectKeys) {
+          const value = record[key];
+          if (typeof value === "string") {
+            results.push(value);
+            break;
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  for (const value of Object.values(summary as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      results.push(value);
+    }
+  }
+  return results;
+}
+
+function extractMarkdownTitle(markdown: string): string | null {
+  const h1Match = /^#\s+(.+)$/m.exec(markdown);
+  if (h1Match?.[1]) {
+    const cleaned = stripMarkdownInlineSyntax(h1Match[1]);
+    if (cleaned) return cleaned;
+  }
+  const h2Match = /^##\s+(.+)$/m.exec(markdown);
+  if (h2Match?.[1]) {
+    const cleaned = stripMarkdownInlineSyntax(h2Match[1]);
+    if (cleaned) return cleaned;
+  }
+  return null;
+}
+
+function extractMarkdownParagraphs(markdown: string): string[] {
+  const blocks = markdown.split(/\n{2,}/);
+  const paragraphs: string[] = [];
+
+  for (const rawBlock of blocks) {
+    const trimmed = rawBlock.trim();
+    if (!trimmed) continue;
+    if (/^(?:#{1,6}\s|!\[|\||>|---|[*]{3}|```)/.test(trimmed)) continue;
+
+    const cleaned = stripMarkdownInlineSyntax(trimmed);
+    if (cleaned.length >= 25) {
+      paragraphs.push(cleaned);
+    }
+    if (paragraphs.length >= 5) break;
+  }
+
+  return paragraphs;
+}
+
+function normalizeMarkdownContent(raw: string): string {
+  return raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, MAX_CONTENT_LENGTH);
+}
+
+/**
+ * Czysta funkcja sprawdzająca, czy metadane z bezpośredniego HTML są zbyt ubogie (np. shell SPA)
+ * i kwalifikują się do wzbogacenia przez Jina AI Reader.
+ */
+export function isThinTrailMetadata(metadata: ImportedTrailMetadata): boolean {
+  if (!metadata.title || metadata.title.trim().length === 0) {
+    return true;
+  }
+  const contentLength = metadata.content?.trim().length ?? 0;
+  return contentLength < THIN_CONTENT_THRESHOLD && metadata.gpxUrls.length === 0;
+}
+
+/**
+ * Czysta funkcja parsująca odpowiedź JSON usługi Jina AI Reader (`Accept: application/json`)
+ * na strukturę `ImportedTrailMetadata` z rygorystycznym filtrowaniem adresów URL.
+ */
+export function extractTrailMetadataFromJinaResponse(
+  rawJson: string,
+  sourceUrl: string,
+): ImportedTrailMetadata {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new UrlImportError(
+      "Nieprawidłowa odpowiedź JSON z usługi Jina Reader.",
+      502,
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new UrlImportError(
+      "Nieprawidłowa odpowiedź JSON z usługi Jina Reader.",
+      502,
+    );
+  }
+
+  const envelope = parsed as Record<string, unknown>;
+  if (typeof envelope.code === "number" && envelope.code >= 400) {
+    throw new UrlImportError(
+      `Usługa Jina Reader zwróciła błąd HTTP ${envelope.code}.`,
+      502,
+    );
+  }
+
+  const data = envelope.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new UrlImportError(
+      "Nieprawidłowa odpowiedź JSON z usługi Jina Reader.",
+      502,
+    );
+  }
+
+  const record = data as Record<string, unknown>;
+  const hostname = getHostname(sourceUrl);
+  const isSlaskieTravel = isSlaskieTravelHostname(hostname);
+
+  const meta = new Map<string, string>();
+  if (
+    record.metadata &&
+    typeof record.metadata === "object" &&
+    !Array.isArray(record.metadata)
+  ) {
+    for (const [key, value] of Object.entries(
+      record.metadata as Record<string, unknown>,
+    )) {
+      if (typeof value === "string" && value.trim().length > 0) {
+        const lowerKey = key.toLowerCase();
+        if (!meta.has(lowerKey)) {
+          meta.set(lowerKey, value.trim());
+        }
+      }
+    }
+  }
+
+  const rawMarkdown =
+    typeof record.content === "string" ? record.content.replace(/\r\n/g, "\n") : "";
+  const normalizedContent = normalizeMarkdownContent(rawMarkdown);
+  const paragraphs = extractMarkdownParagraphs(rawMarkdown);
+
+  const rawTitle =
+    (typeof record.title === "string" && record.title.trim()) ||
+    meta.get("og:title") ||
+    meta.get("twitter:title") ||
+    extractMarkdownTitle(rawMarkdown) ||
+    null;
+
+  const title = rawTitle ? cleanSiteSuffix(rawTitle, hostname) || null : null;
+
+  const rawDescription =
+    (typeof record.description === "string" && record.description.trim()) ||
+    meta.get("og:description") ||
+    meta.get("description") ||
+    meta.get("twitter:description") ||
+    paragraphs[0] ||
+    null;
+
+  const shortDescription = rawDescription
+    ? truncateText(rawDescription, MAX_SHORT_DESCRIPTION_LENGTH)
+    : null;
+
+  const content = normalizedContent || (rawDescription ? rawDescription.slice(0, MAX_CONTENT_LENGTH) : null);
+
+  const gpxSet = new Set<string>();
+  const addGpxCandidate = (rawCandidate: string) => {
+    const resolved = resolveHttpUrl(rawCandidate, sourceUrl);
+    if (resolved && isGpxCandidateUrl(resolved, isSlaskieTravel)) {
+      gpxSet.add(resolved);
+    }
+  };
+
+  for (const linkUrl of extractStringUrlsFromSummary(record.links, [
+    "url",
+    "href",
+  ])) {
+    addGpxCandidate(linkUrl);
+  }
+  for (const match of rawMarkdown.matchAll(/(?<!!)\[[^\]]*\]\(([^)]+)\)/g)) {
+    const target = match[1] ? stripMarkdownUrlToken(match[1]) : "";
+    if (target) {
+      addGpxCandidate(target);
+    }
+  }
+  const inlineGpxRegex = /https?:\/\/[^\s"'<>()]+?\.gpx(?:\?[^\s"'<>()]*)?/gi;
+  for (const match of rawMarkdown.matchAll(inlineGpxRegex)) {
+    addGpxCandidate(match[0]);
+  }
+  if (isSlaskieTravel) {
+    const slaskieGpxMatch =
+      /\/download\/route\/gpx\/(\d+)/i.exec(rawMarkdown) ??
+      (gpxSet.size === 0 ? /\/route\/(\d+)/i.exec(sourceUrl) : null);
+    if (slaskieGpxMatch?.[1]) {
+      const resolved = resolveHttpUrl(
+        `/download/route/gpx/${slaskieGpxMatch[1]}`,
+        sourceUrl,
+      );
+      if (resolved) {
+        gpxSet.add(resolved);
+      }
+    }
+  }
+  const gpxUrls = Array.from(gpxSet);
+
+  const imageSet = new Set<string>();
+  const addImageCandidate = (
+    rawCandidate: string | undefined,
+    filterNoise: boolean,
+  ) => {
+    if (!rawCandidate) return;
+    if (filterNoise && /favicon|sprite|logo|pixel|spacer/i.test(rawCandidate)) {
+      return;
+    }
+    const resolved = resolveHttpUrl(rawCandidate, sourceUrl);
+    if (resolved) {
+      imageSet.add(resolved);
+    }
+  };
+
+  addImageCandidate(meta.get("og:image"), false);
+  addImageCandidate(meta.get("og:image:secure_url"), false);
+  addImageCandidate(meta.get("twitter:image"), false);
+
+  for (const imageUrl of extractStringUrlsFromSummary(record.images, [
+    "url",
+    "src",
+  ])) {
+    addImageCandidate(imageUrl, true);
+  }
+  for (const match of rawMarkdown.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)) {
+    const target = match[1] ? stripMarkdownUrlToken(match[1]) : "";
+    addImageCandidate(target, true);
+  }
+
+  const imageUrls = Array.from(imageSet);
+  const coverImageUrl = imageUrls[0] ?? null;
+
+  const telemetryText = [
+    rawDescription ?? "",
+    stripMarkdownInlineSyntax(rawMarkdown),
+  ].join(" ");
+  const telemetry = inferTelemetryFromText(telemetryText);
+
+  const sourceName = isSlaskieTravel
+    ? "SLASKIE.travel"
+    : meta.get("og:site_name") ??
+      (hostname ? hostname.replace(/^www\./, "") : null);
+
+  const region: RegionSlug | null = isSlaskieTravel ? "slaskie" : null;
+
+  return {
+    sourceUrl,
+    sourceName,
+    title,
+    shortDescription,
+    content,
+    coverImageUrl,
+    imageUrls,
+    gpxUrl: gpxUrls[0] ?? null,
+    gpxUrls,
+    region,
+    distanceKm: telemetry.distanceKm,
+    elevationGainM: telemetry.elevationGainM,
+    difficulty: telemetry.difficulty,
+    surface: telemetry.surface,
+    parsedGpx: null,
+  };
+}
+
+function pickRicherText(
+  directValue: string | null,
+  jinaValue: string | null,
+): string | null {
+  const directTrimmed = directValue?.trim() ?? "";
+  const jinaTrimmed = jinaValue?.trim() ?? "";
+  if (!directTrimmed && !jinaTrimmed) return null;
+  if (!directTrimmed) return jinaTrimmed;
+  if (!jinaTrimmed) return directTrimmed;
+  return jinaTrimmed.length > directTrimmed.length ? jinaTrimmed : directTrimmed;
+}
+
+/**
+ * Deterministycznie scala częściowe metadane z bezpośredniego HTML z danymi z Jina AI Reader.
+ */
+export function mergeTrailMetadata(
+  direct: ImportedTrailMetadata,
+  jina: ImportedTrailMetadata,
+): ImportedTrailMetadata {
+  const imageUrls = Array.from(new Set([...direct.imageUrls, ...jina.imageUrls]));
+  const gpxUrls = Array.from(new Set([...direct.gpxUrls, ...jina.gpxUrls]));
+
+  return {
+    sourceUrl: direct.sourceUrl,
+    sourceName: direct.sourceName ?? jina.sourceName,
+    title: pickRicherText(direct.title, jina.title),
+    shortDescription: pickRicherText(
+      direct.shortDescription,
+      jina.shortDescription,
+    ),
+    content: pickRicherText(direct.content, jina.content),
+    coverImageUrl:
+      direct.coverImageUrl ?? jina.coverImageUrl ?? imageUrls[0] ?? null,
+    imageUrls,
+    gpxUrl: gpxUrls[0] ?? null,
+    gpxUrls,
+    region: direct.region ?? jina.region,
+    distanceKm: direct.distanceKm ?? jina.distanceKm,
+    elevationGainM: direct.elevationGainM ?? jina.elevationGainM,
+    difficulty: direct.difficulty ?? jina.difficulty,
+    surface: direct.surface ?? jina.surface,
+    parsedGpx: null,
+    importMethod: "jina-enriched",
+  };
+}
+
 async function readResponseTextWithLimit(
   response: Response,
   maxBytes: number,
   resourceLabel = "Docelowa strona",
   limitLabel = "2 MB",
+  oversizeStatusCode: 422 | 502 = 422,
 ): Promise<string> {
   const contentLengthHeader = response.headers.get("content-length");
   if (contentLengthHeader) {
@@ -736,7 +1144,7 @@ async function readResponseTextWithLimit(
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
       throw new UrlImportError(
         `${resourceLabel} przekracza maksymalny limit rozmiaru (${limitLabel}).`,
-        422,
+        oversizeStatusCode,
       );
     }
   }
@@ -746,7 +1154,7 @@ async function readResponseTextWithLimit(
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
       throw new UrlImportError(
         `${resourceLabel} przekracza maksymalny limit rozmiaru (${limitLabel}).`,
-        422,
+        oversizeStatusCode,
       );
     }
     return text;
@@ -766,7 +1174,7 @@ async function readResponseTextWithLimit(
       await reader.cancel().catch(() => undefined);
       throw new UrlImportError(
         `${resourceLabel} przekracza maksymalny limit rozmiaru (${limitLabel}).`,
-        422,
+        oversizeStatusCode,
       );
     }
     chunks.push(value);
@@ -787,6 +1195,7 @@ function isRedirectStatus(status: number): boolean {
 
 interface FetchSafeExternalTextConfig {
   accept: string;
+  headers?: Record<string, string>;
   maxBytes: number;
   timeoutMs: number;
   fetchFn: typeof fetch;
@@ -794,6 +1203,8 @@ interface FetchSafeExternalTextConfig {
   resourceLabel: string;
   limitLabel: string;
   allowedContentTypes?: readonly string[];
+  oversizeStatusCode?: 422 | 502;
+  serviceLabel?: string;
 }
 
 async function fetchSafeExternalText(
@@ -801,6 +1212,16 @@ async function fetchSafeExternalText(
   config: FetchSafeExternalTextConfig,
 ): Promise<{ finalUrl: URL; text: string }> {
   let currentUrl = validateSafeExternalUrl(rawUrl);
+  const initialOrigin = currentUrl.origin;
+  const requestHeaders: Record<string, string> = {
+    Accept: config.accept,
+    "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
+    "User-Agent":
+      "SzlakiRoweroweBot/1.0 (+https://szlaki-rowerowe.vercel.app)",
+    ...config.headers,
+  };
+  const timeoutSeconds = Math.max(1, Math.round(config.timeoutMs / 1000));
+  const serviceLabel = config.serviceLabel ?? "zewnętrznego serwera";
   let response: Response | null = null;
 
   for (
@@ -815,12 +1236,7 @@ async function fetchSafeExternalText(
         method: "GET",
         redirect: "manual",
         signal: AbortSignal.timeout(config.timeoutMs),
-        headers: {
-          Accept: config.accept,
-          "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
-          "User-Agent":
-            "SzlakiRoweroweBot/1.0 (+https://szlaki-rowerowe.vercel.app)",
-        },
+        headers: { ...requestHeaders },
       });
     } catch (error) {
       if (
@@ -830,14 +1246,18 @@ async function fetchSafeExternalText(
         throw error;
       }
       if (error instanceof Error && error.name === "TimeoutError") {
-        throw new UrlImportError(
-          "Przekroczono czas oczekiwania (8s) na odpowiedź zewnętrznego serwera.",
+        throw new InternalUpstreamImportError(
+          `Przekroczono czas oczekiwania (${timeoutSeconds}s) na odpowiedź ${serviceLabel}.`,
           502,
+          { fallbackEligible: true },
         );
       }
-      throw new UrlImportError(
-        "Nie udało się pobrać strony z podanego adresu URL.",
+      throw new InternalUpstreamImportError(
+        config.serviceLabel
+          ? `Nie udało się połączyć z usługą ${config.serviceLabel}.`
+          : "Nie udało się pobrać strony z podanego adresu URL.",
         502,
+        { fallbackEligible: true },
       );
     }
 
@@ -855,8 +1275,24 @@ async function fetchSafeExternalText(
           502,
         );
       }
-      const nextRaw = new URL(location, currentUrl).toString();
-      currentUrl = validateSafeExternalUrl(nextRaw);
+      let nextRaw: string;
+      try {
+        nextRaw = new URL(location, currentUrl).toString();
+      } catch {
+        throw new UrlImportError(
+          "Serwer zwrócił nieprawidłowy nagłówek Location w przekierowaniu.",
+          502,
+        );
+      }
+      const nextUrl = validateSafeExternalUrl(nextRaw);
+      if (nextUrl.origin !== initialOrigin) {
+        for (const key of Object.keys(requestHeaders)) {
+          if (key.toLowerCase() === "authorization") {
+            delete requestHeaders[key];
+          }
+        }
+      }
+      currentUrl = nextUrl;
       continue;
     }
 
@@ -864,13 +1300,18 @@ async function fetchSafeExternalText(
   }
 
   if (!response) {
-    throw new UrlImportError("Brak odpowiedzi z zewnętrznego serwera.", 502);
+    throw new UrlImportError(`Brak odpowiedzi z ${serviceLabel}.`, 502);
   }
 
   if (!response.ok) {
-    throw new UrlImportError(
-      `Zewnętrzny serwer zwrócił błąd HTTP ${response.status}.`,
+    const status = response.status;
+    const fallbackEligible = status === 403 || status === 429 || status >= 500;
+    throw new InternalUpstreamImportError(
+      config.serviceLabel
+        ? `Usługa ${config.serviceLabel} zwróciła błąd HTTP ${status}.`
+        : `Zewnętrzny serwer zwrócił błąd HTTP ${status}.`,
       502,
+      { upstreamStatus: status, fallbackEligible },
     );
   }
 
@@ -895,36 +1336,172 @@ async function fetchSafeExternalText(
     config.maxBytes,
     config.resourceLabel,
     config.limitLabel,
+    config.oversizeStatusCode ?? 422,
   );
 
   return { finalUrl: currentUrl, text };
 }
 
+function buildJinaRequestUrl(baseUrl: URL, targetUrl: URL): URL {
+  const normalizedBase = `${baseUrl.toString().replace(/\/+$/, "")}/`;
+  return validateSafeExternalUrl(`${normalizedBase}${targetUrl.toString()}`);
+}
+
+interface FetchFromJinaReaderConfig {
+  fetchFn: typeof fetch;
+  resolveDns: DnsResolver;
+  jinaTimeoutMs: number;
+  jinaApiKey?: string;
+  jinaBaseUrl?: string;
+}
+
+async function fetchFromJinaReader(
+  targetUrl: URL,
+  config: FetchFromJinaReaderConfig,
+): Promise<ImportedTrailMetadata> {
+  const baseUrl = validateSafeExternalUrl(
+    config.jinaBaseUrl ?? DEFAULT_JINA_BASE_URL,
+  );
+  const requestUrl = buildJinaRequestUrl(baseUrl, targetUrl);
+
+  const headers: Record<string, string> = {
+    "X-With-Links-Summary": "true",
+    "X-With-Images-Summary": "true",
+  };
+  const rawApiKey =
+    config.jinaApiKey !== undefined
+      ? config.jinaApiKey
+      : process.env.JINA_API_KEY;
+  const apiKey = rawApiKey?.trim();
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const { text: rawJson } = await fetchSafeExternalText(requestUrl.toString(), {
+    accept: "application/json",
+    headers,
+    maxBytes: MAX_RESPONSE_BYTES,
+    timeoutMs: config.jinaTimeoutMs,
+    fetchFn: config.fetchFn,
+    resolveDns: config.resolveDns,
+    resourceLabel: "Odpowiedź usługi Jina Reader",
+    limitLabel: "2 MB",
+    oversizeStatusCode: 502,
+    serviceLabel: "Jina Reader",
+  });
+
+  return extractTrailMetadataFromJinaResponse(rawJson, targetUrl.toString());
+}
+
 /**
- * Bezpiecznie pobiera zewnętrzną stronę (ochrona SSRF, walidacja DNS,
- * kontrola przekierowań, timeout 8s, limit 2 MB) oraz opcjonalny plik GPX (limit 5 MB)
- * i zwraca ustrukturyzowane metadane szlaku wraz z `parsedGpx`.
+ * Bezpiecznie pobiera zewnętrzną stronę (tryb hybrydowy: direct-first z automatycznym
+ * fallbackiem/wzbogacaniem przez Jina AI Reader lub tryb jawny `direct` / `jina`).
+ * Ochrona SSRF/DNS wykonywana jest ZAWSZE przed pierwszym żądaniem (w każdym trybie),
+ * a pliki GPX (limit 5 MB) pobierane są wyłącznie bezpośrednio.
  */
 export async function importTrailFromUrl(
   rawUrl: string,
   options?: ImportUrlOptions,
 ): Promise<ImportedTrailMetadata> {
+  const mode: ImportMode = options?.mode ?? "auto";
   const fetchFn = options?.fetchFn ?? fetch;
   const resolveDns = options?.resolveDns ?? defaultDnsResolver;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const jinaTimeoutMs = options?.jinaTimeoutMs ?? DEFAULT_JINA_TIMEOUT_MS;
 
-  const { finalUrl, text: html } = await fetchSafeExternalText(rawUrl, {
-    accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-    maxBytes: MAX_RESPONSE_BYTES,
-    timeoutMs,
-    fetchFn,
-    resolveDns,
-    resourceLabel: "Docelowa strona",
-    limitLabel: "2 MB",
-    allowedContentTypes: ["text/html", "application/xhtml+xml", "text/plain"],
-  });
+  const validatedTargetUrl = validateSafeExternalUrl(rawUrl);
+  await assertSafeResolvedHost(validatedTargetUrl, resolveDns);
 
-  const metadata = extractTrailMetadataFromHtml(html, finalUrl.toString());
+  let metadata: ImportedTrailMetadata;
+  let importMethod: ImportMethod;
+
+  if (mode === "jina") {
+    metadata = await fetchFromJinaReader(validatedTargetUrl, {
+      fetchFn,
+      resolveDns,
+      jinaTimeoutMs,
+      jinaApiKey: options?.jinaApiKey,
+      jinaBaseUrl: options?.jinaBaseUrl,
+    });
+    importMethod = "jina-direct";
+  } else {
+    let directMetadata: ImportedTrailMetadata | null = null;
+    let fallbackMetadata: ImportedTrailMetadata | null = null;
+
+    try {
+      const { finalUrl, text: html } = await fetchSafeExternalText(
+        validatedTargetUrl.toString(),
+        {
+          accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+          maxBytes: MAX_RESPONSE_BYTES,
+          timeoutMs,
+          fetchFn,
+          resolveDns,
+          resourceLabel: "Docelowa strona",
+          limitLabel: "2 MB",
+          allowedContentTypes: [
+            "text/html",
+            "application/xhtml+xml",
+            "text/plain",
+          ],
+          oversizeStatusCode: 422,
+        },
+      );
+      directMetadata = extractTrailMetadataFromHtml(html, finalUrl.toString());
+    } catch (error) {
+      if (
+        mode === "auto" &&
+        error instanceof InternalUpstreamImportError &&
+        error.fallbackEligible
+      ) {
+        fallbackMetadata = await fetchFromJinaReader(validatedTargetUrl, {
+          fetchFn,
+          resolveDns,
+          jinaTimeoutMs,
+          jinaApiKey: options?.jinaApiKey,
+          jinaBaseUrl: options?.jinaBaseUrl,
+        });
+      } else {
+        throw error;
+      }
+    }
+
+    if (fallbackMetadata) {
+      metadata = fallbackMetadata;
+      importMethod = "jina-fallback";
+    } else if (
+      directMetadata &&
+      mode === "auto" &&
+      isThinTrailMetadata(directMetadata)
+    ) {
+      const targetForJina = validateSafeExternalUrl(directMetadata.sourceUrl);
+      try {
+        const jinaMetadata = await fetchFromJinaReader(targetForJina, {
+          fetchFn,
+          resolveDns,
+          jinaTimeoutMs,
+          jinaApiKey: options?.jinaApiKey,
+          jinaBaseUrl: options?.jinaBaseUrl,
+        });
+        metadata = mergeTrailMetadata(directMetadata, jinaMetadata);
+        importMethod = "jina-enriched";
+      } catch (error) {
+        if (error instanceof SsrfBlockedError) {
+          throw error;
+        }
+        metadata = directMetadata;
+        importMethod = "direct";
+      }
+    } else if (directMetadata) {
+      metadata = directMetadata;
+      importMethod = "direct";
+    } else {
+      throw new UrlImportError(
+        "Nie udało się pobrać strony z podanego adresu URL.",
+        502,
+      );
+    }
+  }
 
   let parsedGpx: ParsedGpxResult | null = null;
   const gpxCandidates =
@@ -948,12 +1525,13 @@ export async function importTrailFromUrl(
       parsedGpx = parseGpx(gpxXml);
       break;
     } catch {
-      // Błąd pobrania/SSRF/limitu/parsowania GPX nie przerywa importu metadanych HTML.
+      // Błąd pobrania/SSRF/limitu/parsowania GPX nie przerywa importu metadanych.
     }
   }
 
   return {
     ...metadata,
     parsedGpx,
+    importMethod,
   };
 }
