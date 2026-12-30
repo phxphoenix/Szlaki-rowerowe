@@ -11,10 +11,27 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { ImportedTrailMetadata } from "@/lib/importer/scraper";
+import type {
+  ImportedTrailMetadata,
+  ImportMethod,
+  ImportMode,
+} from "@/lib/importer/scraper";
 
 export interface UrlImporterCardProps {
   onImport: (metadata: ImportedTrailMetadata) => void;
+}
+
+function formatImportMethodNote(importMethod?: ImportMethod): string | null {
+  switch (importMethod) {
+    case "jina-fallback":
+      return "Tryb: automatyczny fallback Jina Reader (strona chroniona lub niedostępna bezpośrednio).";
+    case "jina-enriched":
+      return "Tryb: dane uzupełniono przez Jina Reader (strona dynamiczna / JS).";
+    case "jina-direct":
+      return "Tryb: wymuszony tryb głęboki Jina Reader.";
+    default:
+      return null;
+  }
 }
 
 function summarizeImportedFields(data: ImportedTrailMetadata): string[] {
@@ -36,6 +53,7 @@ function summarizeImportedFields(data: ImportedTrailMetadata): string[] {
 
 export function UrlImporterCard({ onImport }: UrlImporterCardProps) {
   const [url, setUrl] = useState("");
+  const [useJinaMode, setUseJinaMode] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successSummary, setSuccessSummary] = useState<string | null>(null);
@@ -50,6 +68,8 @@ export function UrlImporterCard({ onImport }: UrlImporterCardProps) {
       return;
     }
 
+    const mode: ImportMode = useJinaMode ? "jina" : "auto";
+
     setIsLoading(true);
     try {
       const response = await fetch("/api/import-url", {
@@ -57,7 +77,7 @@ export function UrlImporterCard({ onImport }: UrlImporterCardProps) {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url: trimmed }),
+        body: JSON.stringify({ url: trimmed, mode }),
       });
 
       const payload = (await response.json().catch(() => null)) as
@@ -80,10 +100,13 @@ export function UrlImporterCard({ onImport }: UrlImporterCardProps) {
 
       onImport(payload);
       const fields = summarizeImportedFields(payload);
-      setSuccessSummary(
+      const baseSummary =
         fields.length > 0
           ? `Pobrano ze strony: ${fields.join(", ")}. Możesz teraz dopracować szczegóły poniżej.`
-          : "Połączono ze stroną i zapisano link źródłowy. Uzupełnij brakujące pola ręcznie.",
+          : "Połączono ze stroną i zapisano link źródłowy. Uzupełnij brakujące pola ręcznie.";
+      const methodNote = formatImportMethodNote(payload.importMethod);
+      setSuccessSummary(
+        methodNote ? `${baseSummary} ${methodNote}` : baseSummary,
       );
     } catch {
       setErrorMessage(
@@ -187,6 +210,29 @@ export function UrlImporterCard({ onImport }: UrlImporterCardProps) {
             )}
           </Button>
         </div>
+
+        <label
+          htmlFor="import-url-deep-mode"
+          className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-2xl border border-white/15 bg-[var(--bg-carbon-elevated)] px-4 py-3 transition-colors hover:border-[#FF5E33]/50"
+        >
+          <input
+            id="import-url-deep-mode"
+            name="deepMode"
+            type="checkbox"
+            checked={useJinaMode}
+            disabled={isLoading}
+            onChange={(event) => setUseJinaMode(event.target.checked)}
+            className="h-5 w-5 rounded border-white/25 accent-[#FF4D1C] disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          <div>
+            <span className="block text-sm font-semibold text-white">
+              Tryb głęboki (Jina Reader / strony JS)
+            </span>
+            <span className="block text-xs text-white/70">
+              Wymuś renderowanie stron dynamicznych lub chronionych przed botami.
+            </span>
+          </div>
+        </label>
 
         {errorMessage && (
           <div
